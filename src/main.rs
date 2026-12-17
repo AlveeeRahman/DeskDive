@@ -162,6 +162,7 @@ async fn session(
     headless: bool,
     sound: bool,
     hud_top_offset: u32,
+    hud_handoff: bool,
 ) -> Result<ControlHandle, Error> {
     let overlay: Arc<dyn Overlay> = if headless {
         Arc::new(overlay::NoopOverlay)
@@ -174,7 +175,13 @@ async fn session(
         } else {
             None
         };
-    Ok(control::start_control(Default::default(), desktop, overlay, audio, models).await?)
+    // `deskdive mcp` is driven by the client. A command typed in the HUD is
+    // stored for that client instead of opening DeskDive's own brain.
+    let control_config = control::ControlConfig {
+        hud_handoff,
+        ..control::ControlConfig::default()
+    };
+    Ok(control::start_control(control_config, desktop, overlay, audio, models).await?)
 }
 
 /// Whether a question may be put to the user. `deskdive mcp` never asks, even
@@ -390,7 +397,8 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     "No brain selected. Set DEEPSEEK_API_KEY or GEMINI_API_KEY, or choose a profile with --config."
                 );
             }
-            let control = session(desktop, models, headless, !text_only, hud_top_offset).await?;
+            let control =
+                session(desktop, models, headless, !text_only, hud_top_offset, false).await?;
             let result = interactive::run(&control, prompt).await;
             control.stop().await?;
             result?;
@@ -404,6 +412,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                         false,
                         false,
                         hud_top_offset,
+                        false,
                     )
                     .await?,
                 )
@@ -426,7 +435,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         }
         Command::Mcp { headless, .. } => {
             let headless = headless || !desktop.capabilities().capture;
-            let control = session(desktop, models, headless, false, hud_top_offset).await?;
+            let control = session(desktop, models, headless, false, hud_top_offset, true).await?;
             tracing::info!("MCP ready on standard I/O");
             let result = mcp::serve_stdio(control.clone()).await;
             control.stop().await?;

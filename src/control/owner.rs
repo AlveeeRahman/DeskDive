@@ -121,6 +121,8 @@ pub(super) struct Owner {
     dialogue: Option<Dialogue>,
     speech: Option<Microphone>,
     playback: Option<BoxFuture<'static, Result<(), AudioError>>>,
+    /// When set, a HUD command is stored for the MCP host instead of opening DeskDive's brain.
+    hud_handoff: bool,
 }
 
 impl Owner {
@@ -131,6 +133,7 @@ impl Owner {
         audio: Option<Arc<dyn AudioBackend>>,
         models: ModelBundle,
     ) -> Self {
+        let hud_handoff = config.hud_handoff;
         Self {
             events: broadcast::channel(256).0,
             status: ControlStatus {
@@ -141,6 +144,7 @@ impl Owner {
                 next_seq: 1,
                 state: Ready,
                 review_id: None,
+                hud_command: None,
             },
             token: CancellationToken::new(),
             job: None,
@@ -163,6 +167,7 @@ impl Owner {
             dialogue: None,
             speech: None,
             playback: None,
+            hud_handoff,
         }
     }
 
@@ -301,6 +306,10 @@ impl Owner {
             Control::Resume(reply) => {
                 let _ = reply.send(self.resume().await);
             }
+            Control::TakeCommand(reply) => {
+                let taken = self.status.hud_command.take();
+                let _ = reply.send(Ok(taken));
+            }
             Control::Interrupt(envelope, update, reply) => {
                 self.submit(envelope, update, reply.into()).await;
             }
@@ -334,7 +343,11 @@ impl Owner {
             }
             OverlayEvent::SubmitCommand(text) => {
                 if self.status.state == Editing {
-                    self.command(text, None).await;
+                    if self.hud_handoff {
+                        self.hand_off(text).await;
+                    } else {
+                        self.command(text, None).await;
+                    }
                 }
             }
         }
@@ -380,10 +393,22 @@ impl Owner {
     }
 
     async fn begin_edit(&mut self) -> Result<(), ControlError> {
-        if self.status.state == Terminated {
+        // Stop ends automation. In an MCP session the HUD field is how the user
+        // asks the client for the next step, so editing stays available.
+        if self.status.state == Terminated && !self.hud_handoff {
             return Err(ControlError::Blocked(Terminated));
         }
         self.interrupt(Editing).await
+    }
+
+    /// Keep a HUD command for the MCP host. DeskDive's own brain stays closed.
+    async fn hand_off(&mut self, text: String) {
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return;
+        }
+        self.status.hud_command = Some(text);
+        let _ = self.resume().await;
     }
 
     async fn resume(&mut self) -> Result<(), ControlError> {

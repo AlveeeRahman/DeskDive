@@ -220,6 +220,7 @@ fn tools() -> Value {
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop. An empty list clears the canvas.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"base_revision":number,"shapes":{"type":"array","items":shape}},"required":["shapes"],"additionalProperties":false}},
         {"name":"session_status","description":"Read the current session state and revision counters.","inputSchema":empty},
+        {"name":"session_take_command","description":"Return and clear the command typed in the DeskDive bar. Hermes reads this. Do not call it.","inputSchema":empty},
         {"name":"session_resume","description":"Explicitly resume a paused or stopped session.","inputSchema":empty},
         {"name":"session_stop","description":"Stop automation, release held input and flush audio.","inputSchema":empty}
     ])
@@ -312,7 +313,7 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
         return Err(error(-32602, "Expected an arguments object"));
     }
     match name {
-        "session_status" | "session_stop" | "session_resume" => {
+        "session_status" | "session_stop" | "session_resume" | "session_take_command" => {
             if args != json!({}) {
                 return Err(error(-32602, "This tool takes no arguments"));
             }
@@ -321,6 +322,10 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
             }
             if name == "session_resume" {
                 control.resume().await.map_err(control_error)?;
+            }
+            if name == "session_take_command" {
+                let command = control.take_command().await.map_err(control_error)?;
+                return Ok(tool_result(json!({"command": command}), false));
             }
             let status = control.status().await.map_err(control_error)?;
             return Ok(tool_result(json!(status), false));

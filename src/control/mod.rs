@@ -180,6 +180,10 @@ pub struct ControlStatus {
     pub observation_id: Option<u64>,
     pub next_seq: u64,
     pub review_id: Option<u64>,
+    /// Text submitted in the HUD during an MCP session. The client reads it
+    /// with `session_take_command`. Absent when nothing is waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud_command: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +193,8 @@ pub struct ControlConfig {
     pub review_timeout: Duration,
     pub model_timeout: Duration,
     pub capture: CaptureRequest,
+    /// MCP host mode: a HUD command is stored for the host instead of opening the brain.
+    pub hud_handoff: bool,
 }
 
 impl Default for ControlConfig {
@@ -199,6 +205,7 @@ impl Default for ControlConfig {
             review_timeout: Duration::from_secs(10),
             model_timeout: Duration::from_secs(60),
             capture: CaptureRequest::default(),
+            hud_handoff: false,
         }
     }
 }
@@ -244,6 +251,7 @@ enum Control {
     Cancel(u64, Reply<()>),
     BeginEdit(Reply<()>),
     Resume(Reply<()>),
+    TakeCommand(Reply<Option<String>>),
 }
 
 enum Request {
@@ -346,6 +354,10 @@ impl ControlHandle {
 
     pub async fn resume(&self) -> Result<(), ControlError> {
         ask(&self.controls, Control::Resume).await
+    }
+
+    pub async fn take_command(&self) -> Result<Option<String>, ControlError> {
+        ask(&self.controls, Control::TakeCommand).await
     }
 
     pub async fn stop(&self) -> Result<(), ControlError> {
