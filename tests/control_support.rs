@@ -83,6 +83,7 @@ pub fn config() -> ControlConfig {
         model_timeout: Duration::from_secs(30),
         capture: CaptureRequest::default(),
         hud_handoff: false,
+        hud_auto: false,
     }
 }
 
@@ -255,6 +256,13 @@ impl Overlay for Harness {
     fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>> {
         Box::pin(async {
             self.log("restore");
+            Ok(())
+        })
+    }
+
+    fn set_resting(&self, resting: bool) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async move {
+            self.log(if resting { "rest" } else { "wake" });
             Ok(())
         })
     }

@@ -83,6 +83,7 @@ enum Command {
     Present(Scene),
     Hide,
     Restore,
+    Rest(bool),
 }
 
 type Request = (Command, oneshot::Sender<ResultOf<()>>);
@@ -195,6 +196,9 @@ impl Overlay for NativeOverlay {
     fn restore_after_capture(&self) -> BoxFuture<'_, ResultOf<()>> {
         self.request(Command::Restore)
     }
+    fn set_resting(&self, resting: bool) -> BoxFuture<'_, ResultOf<()>> {
+        self.request(Command::Rest(resting))
+    }
 }
 
 struct Hud<S> {
@@ -205,6 +209,8 @@ struct Hud<S> {
     workspace: Rect,
     layout: Option<PillLayout>,
     hidden: usize,
+    /// Off screen because the session is dormant or stopped, not for a capture.
+    resting: bool,
     editing: bool,
     command: String,
     countdown: Option<String>,
@@ -232,6 +238,7 @@ impl<S: Surfaces> Hud<S> {
             },
             layout: None,
             hidden: 0,
+            resting: false,
             editing: false,
             command: String::new(),
             countdown: None,
@@ -248,7 +255,7 @@ impl<S: Surfaces> Hud<S> {
                 if self.windows.capture_excluded()? {
                     return Ok(());
                 }
-                if self.hidden == 0 && self.scene.is_some() {
+                if self.hidden == 0 && self.scene.is_some() && !self.resting {
                     if self.editing {
                         self.windows.set_editing(false)?;
                     }
@@ -258,13 +265,33 @@ impl<S: Surfaces> Hud<S> {
                 Ok(())
             }
             Command::Restore => {
-                if self.hidden == 1 && self.scene.is_some() {
+                if self.hidden == 1 && self.scene.is_some() && !self.resting {
                     self.windows.set_visible(true)?;
                     if self.editing {
                         self.windows.set_editing(true)?;
                     }
                 }
                 self.hidden = self.hidden.saturating_sub(1);
+                Ok(())
+            }
+            Command::Rest(resting) => {
+                if resting == self.resting {
+                    return Ok(());
+                }
+                // Unlike the capture barrier this also applies where the HUD
+                // is excluded from capture natively and never hides for one.
+                if self.hidden == 0 && self.scene.is_some() {
+                    // Focus needs a mapped window: drop it before unmapping
+                    // and take it back only after mapping.
+                    if resting && self.editing {
+                        self.windows.set_editing(false)?;
+                    }
+                    self.windows.set_visible(!resting)?;
+                    if !resting && self.editing {
+                        self.windows.set_editing(true)?;
+                    }
+                }
+                self.resting = resting;
                 Ok(())
             }
         }
@@ -302,7 +329,7 @@ impl<S: Surfaces> Hud<S> {
             )?;
             frame.layout
         };
-        if self.hidden == 0 {
+        if self.hidden == 0 && !self.resting {
             if self.scene.is_none() {
                 self.windows.set_visible(true)?;
             }
@@ -384,7 +411,7 @@ impl<S: Surfaces> Hud<S> {
                         self.emit(event)?;
                     }
                 }
-                _ if self.hidden != 0 => {}
+                _ if self.hidden != 0 || self.resting => {}
                 UiInput::Text(s) if self.editing => {
                     self.command.extend(s.chars().filter(|c| !c.is_control()));
                     repaint = true;

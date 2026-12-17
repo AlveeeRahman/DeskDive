@@ -269,7 +269,7 @@ impl Renderer {
             stroke(&mut p, &bg, RIM, 1.25);
         }
         let orb = match state {
-            PillState::Running => Color::rgb(34, 197, 94),
+            PillState::Running | PillState::Working => Color::rgb(34, 197, 94),
             PillState::Listening | PillState::Editing => ACCENT,
             PillState::Reviewing(_) | PillState::Paused => Color::rgb(229, 154, 43),
             PillState::Ready => Color::rgb(214, 211, 203),

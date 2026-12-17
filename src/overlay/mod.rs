@@ -99,6 +99,12 @@ pub trait Overlay: Send + Sync {
     /// Paired with restore_after_capture even if the capture itself fails.
     fn hide_for_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>>;
     fn restore_after_capture(&self) -> BoxFuture<'_, Result<(), OverlayError>>;
+    /// Take the HUD off screen while nothing uses the session, or put it back.
+    /// Independent of the capture barrier: a capture taken at rest leaves the
+    /// HUD hidden. Overlays with nothing to show accept and ignore it.
+    fn set_resting(&self, _resting: bool) -> BoxFuture<'_, Result<(), OverlayError>> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -122,6 +128,8 @@ pub enum OverlayShape {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PillState {
     Ready,
+    /// Ready, while an MCP client works on a command typed in the Pill.
+    Working,
     Listening,
     Running,
     Paused,

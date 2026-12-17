@@ -58,6 +58,15 @@ struct Cli {
     command: Command,
 }
 
+/// When `deskdive mcp` keeps its HUD on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum Hud {
+    /// From start to exit. A stopped session leaves the Stopped Pill up.
+    Always,
+    /// Only while the session is in use.
+    Auto,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Start an interactive session. Type quit or press Escape twice to stop.
@@ -107,6 +116,10 @@ enum Command {
         /// Hide the HUD while keeping desktop tools available on a connected display.
         #[arg(long)]
         headless: bool,
+        /// When the HUD is on screen. `auto` shows it once a tool uses the desktop
+        /// and takes it away again when the session is stopped.
+        #[arg(long, value_enum, default_value_t = Hud::Always)]
+        hud: Hud,
     },
     /// Register this executable's KDE desktop entry for KWin Wayland permissions.
     #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -125,6 +138,7 @@ impl Cli {
             Command::Mcp {
                 print_config,
                 headless,
+                ..
             } => !print_config && !headless,
             Command::Run { headless, .. } => !headless,
             Command::Doctor { .. } => true,
@@ -163,6 +177,7 @@ async fn session(
     sound: bool,
     hud_top_offset: u32,
     hud_handoff: bool,
+    hud_auto: bool,
 ) -> Result<ControlHandle, Error> {
     let overlay: Arc<dyn Overlay> = if headless {
         Arc::new(overlay::NoopOverlay)
@@ -179,6 +194,7 @@ async fn session(
     // stored for that client instead of opening DeskDive's own brain.
     let control_config = control::ControlConfig {
         hud_handoff,
+        hud_auto,
         ..control::ControlConfig::default()
     };
     Ok(control::start_control(control_config, desktop, overlay, audio, models).await?)
@@ -397,8 +413,16 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     "No brain selected. Set DEEPSEEK_API_KEY or GEMINI_API_KEY, or choose a profile with --config."
                 );
             }
-            let control =
-                session(desktop, models, headless, !text_only, hud_top_offset, false).await?;
+            let control = session(
+                desktop,
+                models,
+                headless,
+                !text_only,
+                hud_top_offset,
+                false,
+                false,
+            )
+            .await?;
             let result = interactive::run(&control, prompt).await;
             control.stop().await?;
             result?;
@@ -412,6 +436,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                         false,
                         false,
                         hud_top_offset,
+                        false,
                         false,
                     )
                     .await?,
@@ -433,9 +458,11 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 println!("Saved benchmark reports to {}", output.display());
             }
         }
-        Command::Mcp { headless, .. } => {
+        Command::Mcp { headless, hud, .. } => {
             let headless = headless || !desktop.capabilities().capture;
-            let control = session(desktop, models, headless, false, hud_top_offset, true).await?;
+            let auto = hud == Hud::Auto;
+            let control =
+                session(desktop, models, headless, false, hud_top_offset, true, auto).await?;
             tracing::info!("MCP ready on standard I/O");
             let result = mcp::serve_stdio(control.clone()).await;
             control.stop().await?;
@@ -457,6 +484,7 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
     if let Command::Mcp {
         print_config: true,
         headless,
+        hud,
     } = cli.command
     {
         #[cfg(target_os = "linux")]
@@ -474,6 +502,10 @@ fn dispatch(cli: Cli) -> Result<(), Error> {
         ];
         if headless {
             command.push(PathBuf::from("--headless"));
+        }
+        // Like --session, the choice must travel with the printed command.
+        if hud == Hud::Auto {
+            command.extend([PathBuf::from("--hud"), PathBuf::from("auto")]);
         }
         // The MCP client starts the server later, with its own environment. A
         // session chosen here must travel with the command, or a mixed desktop
@@ -550,6 +582,7 @@ mod tests {
         let mcp = Command::Mcp {
             print_config: false,
             headless: false,
+            hud: Hud::Always,
         };
         let run = Command::Run {
             prompt: None,

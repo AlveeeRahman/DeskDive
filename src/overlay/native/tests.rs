@@ -83,6 +83,7 @@ fn narrow_pill_preserves_status_and_review_controls() {
         (PillState::Ready, STATUS_READY),
         (PillState::Listening, STATUS_LISTENING),
         (PillState::Running, STATUS_RUNNING),
+        (PillState::Working, STATUS_WORKING),
         (PillState::Editing, STATUS_EDITING),
         (PillState::Paused, STATUS_PAUSED),
         (
@@ -387,5 +388,47 @@ fn appkit_clicks_stay_local_to_the_shifted_pill() {
                 assert_eq!(layout.hit_test(&s.pill, px, py, now), Some(expected));
             }
         }
+    }
+}
+
+#[test]
+fn a_resting_hud_stays_off_screen_through_presents_and_captures_until_woken() {
+    for excluded in [false, true] {
+        let surfaces = TestSurfaces {
+            excluded,
+            ..Default::default()
+        };
+        let mut hud = Hud::new(surfaces, Events::default());
+        // Resting before the first frame: the Pill never appears.
+        hud.request(Command::Rest(true)).unwrap();
+        hud.present(scene(PillState::Ready)).unwrap();
+        assert!(!hud.windows.visible);
+        // A capture at rest must not bring it back.
+        hud.request(Command::Hide).unwrap();
+        hud.request(Command::Restore).unwrap();
+        assert!(!hud.windows.visible);
+        hud.request(Command::Rest(false)).unwrap();
+        assert!(hud.windows.visible);
+
+        // Resting while the editor has the keyboard gives the keyboard back.
+        hud.present(scene(PillState::Editing)).unwrap();
+        assert!(hud.windows.editing);
+        hud.request(Command::Rest(true)).unwrap();
+        assert!(!hud.windows.visible && !hud.windows.editing);
+        hud.windows.inputs = vec![UiInput::Text("x".into()), UiInput::Enter];
+        hud.poll().unwrap();
+        assert!(hud.command.is_empty());
+        hud.request(Command::Rest(false)).unwrap();
+        assert!(hud.windows.visible && hud.windows.editing);
+
+        // Waking during a capture waits for the capture to end, except where
+        // the HUD is excluded from capture and never hides for one.
+        hud.present(scene(PillState::Running)).unwrap();
+        hud.request(Command::Rest(true)).unwrap();
+        hud.request(Command::Hide).unwrap();
+        hud.request(Command::Rest(false)).unwrap();
+        assert_eq!(hud.windows.visible, excluded);
+        hud.request(Command::Restore).unwrap();
+        assert!(hud.windows.visible);
     }
 }

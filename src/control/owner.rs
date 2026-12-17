@@ -123,6 +123,8 @@ pub(super) struct Owner {
     playback: Option<BoxFuture<'static, Result<(), AudioError>>>,
     /// When set, a HUD command is stored for the MCP host instead of opening DeskDive's brain.
     hud_handoff: bool,
+    /// When set, the HUD is on screen only while the desktop session is in use.
+    hud_auto: bool,
 }
 
 impl Owner {
@@ -134,6 +136,7 @@ impl Owner {
         models: ModelBundle,
     ) -> Self {
         let hud_handoff = config.hud_handoff;
+        let hud_auto = config.hud_auto;
         Self {
             events: broadcast::channel(256).0,
             status: ControlStatus {
@@ -145,6 +148,8 @@ impl Owner {
                 state: Ready,
                 review_id: None,
                 hud_command: None,
+                client_busy: false,
+                hud_hidden: false,
             },
             token: CancellationToken::new(),
             job: None,
@@ -168,6 +173,7 @@ impl Owner {
             speech: None,
             playback: None,
             hud_handoff,
+            hud_auto,
         }
     }
 
@@ -264,6 +270,9 @@ impl Owner {
                 request = requests.recv(), if can_request => match request {
                     Some(Request::Submit(queued_at, envelope, update, reply)) => {
                         let reply = Destination { queued: queued_at.elapsed(), ..reply.into() };
+                        if !blocked(self.status.state) {
+                            self.wake_hud().await;
+                        }
                         self.submit(envelope, update, reply).await;
                     }
                     Some(Request::Observe(request, reply)) => {
@@ -271,6 +280,7 @@ impl Owner {
                             let _ = reply.send(Err(ControlError::Blocked(self.status.state)));
                             continue;
                         }
+                        self.wake_hud().await;
                         let mut work = self.work();
                         self.job = Some(Box::pin(async move {
                             let result = work.capture(request).await;
@@ -309,6 +319,9 @@ impl Owner {
             Control::TakeCommand(reply) => {
                 let taken = self.status.hud_command.take();
                 let _ = reply.send(Ok(taken));
+            }
+            Control::Finish(reply) => {
+                let _ = reply.send(self.finish().await);
             }
             Control::Interrupt(envelope, update, reply) => {
                 self.submit(envelope, update, reply.into()).await;
@@ -408,6 +421,9 @@ impl Owner {
             return;
         }
         self.status.hud_command = Some(text);
+        // The Pill reads Working until the client reports the end of its turn,
+        // so the user can see that the command went somewhere.
+        self.status.client_busy = true;
         let _ = self.resume().await;
     }
 
@@ -421,7 +437,54 @@ impl Owner {
             self.listen();
             self.present().await?;
         }
+        self.wake_hud().await;
         Ok(())
+    }
+
+    /// The client finished its turn. Between turns the session is ready, not
+    /// running, so ordinary keyboard and mouse use is not a takeover.
+    async fn finish(&mut self) -> Result<(), ControlError> {
+        if self.status.state == Reviewing {
+            return Err(ControlError::Blocked(Reviewing));
+        }
+        let was_busy = std::mem::take(&mut self.status.client_busy);
+        // DeskDive's own brain ends its turns in finish_if_idle. Only a session
+        // driven from outside is left running with nothing in flight.
+        let idle = self.status.state == Running
+            && self.job.is_none()
+            && self.dialogue.is_none()
+            && !self.instant_turn;
+        if idle {
+            self.repeats.reset();
+            self.status.state = Ready;
+            self.listen();
+        }
+        if idle || was_busy {
+            self.present().await?;
+        }
+        Ok(())
+    }
+
+    /// Take the HUD off screen while nothing is using the desktop.
+    pub(super) async fn rest_hud(&mut self) {
+        if !self.hud_auto || self.status.hud_hidden {
+            return;
+        }
+        match self.overlay.set_resting(true).await {
+            Ok(()) => self.status.hud_hidden = true,
+            Err(error) => self.report_error(error),
+        }
+    }
+
+    /// Put the HUD back when a request or a resume uses the session again.
+    async fn wake_hud(&mut self) {
+        if !self.status.hud_hidden {
+            return;
+        }
+        match self.overlay.set_resting(false).await {
+            Ok(()) => self.status.hud_hidden = false,
+            Err(error) => self.report_error(error),
+        }
     }
 
     fn retire_generation(&mut self) {
@@ -454,6 +517,7 @@ impl Owner {
         self.status.scene_revision += 1;
         self.status.state = state;
         self.status.review_id = None;
+        self.status.client_busy = false;
         self.pending = None;
         self.status.observation_id = None;
         self.last = None;
@@ -515,6 +579,9 @@ impl Owner {
                 .await
                 .inspect_err(|error| self.report_error(error))?;
         }
+        if self.status.state == Terminated {
+            self.rest_hud().await;
+        }
         if leaving_running {
             self.takeover_until = Some(Instant::now());
         }
@@ -529,6 +596,7 @@ impl Owner {
 
     fn scene(&self) -> Scene {
         let pill = match self.status.state {
+            Ready if self.status.client_busy => PillState::Working,
             Ready => PillState::Ready,
             Listening => PillState::Listening,
             Running => PillState::Running,

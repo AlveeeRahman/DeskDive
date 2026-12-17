@@ -56,7 +56,7 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
     assert!(replies[0]["result"]["capabilities"]["tools"].is_object());
     assert_eq!(replies[1]["id"], 42);
     let tools = replies[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 8);
     for name in [
         "desktop_observe",
         "desktop_act",
@@ -64,6 +64,7 @@ async fn handshake_and_tool_discovery_are_one_frame_per_request_and_silent_for_n
         "session_status",
         "session_take_command",
         "session_resume",
+        "session_finish",
         "session_stop",
     ] {
         let tool = tools.iter().find(|item| item["name"] == name).unwrap();
@@ -413,4 +414,359 @@ async fn hud_handoff_keeps_the_typed_command_for_the_mcp_host() {
         control.take_command().await.unwrap().as_deref(),
         Some("open Files again")
     );
+}
+
+async fn start_with(io: &Arc<Harness>, hud_handoff: bool, hud_auto: bool) -> ControlHandle {
+    let mut settings = config();
+    settings.hud_handoff = hud_handoff;
+    settings.hud_auto = hud_auto;
+    deskdive::control::start_control(
+        settings,
+        io.clone(),
+        io.clone(),
+        Some(io.clone()),
+        deskdive::models::ModelBundle {
+            speech: io.clone(),
+            brain: io.clone(),
+            motor: io.clone(),
+            verify: io.clone(),
+            capabilities: io.capabilities,
+        },
+    )
+    .await
+    .unwrap()
+}
+
+async fn settled(
+    control: &ControlHandle,
+    what: &str,
+    done: impl Fn(&deskdive::control::ControlStatus) -> bool,
+) -> deskdive::control::ControlStatus {
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let status = control.status().await.unwrap();
+            if done(&status) {
+                break status;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"))
+}
+
+fn count(io: &Harness, entry: &str) -> usize {
+    io.trace
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|seen| **seen == entry)
+        .count()
+}
+
+#[tokio::test]
+async fn auto_hud_stays_off_screen_until_a_tool_uses_the_desktop_and_leaves_on_stop() {
+    let io = Arc::new(Harness::default());
+    let control = start_with(&io, true, true).await;
+    {
+        // Hidden before the first frame, so a dormant Pill never flashes.
+        let trace = io.trace.lock().unwrap();
+        let rest = trace.iter().position(|entry| *entry == "rest").unwrap();
+        let present = trace.iter().position(|entry| *entry == "present").unwrap();
+        assert!(rest < present, "{trace:?}");
+    }
+    let status = control.status().await.unwrap();
+    assert!(status.hud_hidden);
+    assert_eq!(status.state, SessionState::Ready);
+
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "session_status", json!({})),
+            call(2, "desktop_observe", json!({})),
+            call(3, "session_status", json!({})),
+        ],
+    )
+    .await;
+    // Reading the status is not using the desktop.
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["hud_hidden"],
+        true
+    );
+    assert_eq!(replies[1]["result"]["content"][1]["mimeType"], "image/png");
+    assert!(replies[2]["result"]["structuredContent"]["hud_hidden"].is_null());
+
+    // A stop on the same pipe preempts what is queued before it, so it goes alone.
+    let replies = exchange(
+        &control,
+        &[
+            call(4, "session_stop", json!({})),
+            call(5, "desktop_observe", json!({})),
+            call(6, "session_resume", json!({})),
+        ],
+    )
+    .await;
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["state"],
+        "terminated"
+    );
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["hud_hidden"],
+        true
+    );
+    // A refused request leaves a stopped HUD away.
+    assert_blocked(&replies[1], "terminated");
+    assert_eq!(replies[2]["result"]["structuredContent"]["state"], "ready");
+    assert!(replies[2]["result"]["structuredContent"]["hud_hidden"].is_null());
+    assert_eq!((count(&io, "rest"), count(&io, "wake")), (2, 2));
+}
+
+#[tokio::test]
+async fn hud_stays_on_screen_from_start_to_stop_unless_auto_is_asked_for() {
+    let io = Arc::new(Harness::default());
+    let control = start_with(&io, true, false).await;
+    exchange(
+        &control,
+        &[
+            call(1, "desktop_observe", json!({})),
+            call(2, "session_stop", json!({})),
+        ],
+    )
+    .await;
+    assert!(!control.status().await.unwrap().hud_hidden);
+    assert_eq!((count(&io, "rest"), count(&io, "wake")), (0, 0));
+}
+
+#[tokio::test]
+async fn a_typed_command_reads_working_until_the_client_finishes_its_turn() {
+    let io = Arc::new(Harness::default());
+    let control = start_with(&io, true, false).await;
+    io.hud.push(deskdive::overlay::OverlayEvent::BeginEdit);
+    settled(&control, "edit did not start", |status| {
+        status.state == SessionState::Editing
+    })
+    .await;
+    io.hud.push(deskdive::overlay::OverlayEvent::SubmitCommand(
+        "open Files".into(),
+    ));
+    let status = settled(&control, "the command was not kept", |status| {
+        status.hud_command.is_some()
+    })
+    .await;
+    assert_eq!(status.state, SessionState::Ready);
+    assert!(status.client_busy);
+    assert_eq!(
+        io.scenes.lock().unwrap().last().unwrap().pill,
+        PillState::Working
+    );
+    // Working is still ready: the keyboard belongs to the user while the client thinks.
+    io.physical(InputKind::Key {
+        key: "a".into(),
+        pressed: true,
+    });
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "session_take_command", json!({})),
+            call(2, "session_status", json!({})),
+            call(3, "session_finish", json!({})),
+        ],
+    )
+    .await;
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["command"],
+        "open Files"
+    );
+    assert_eq!(replies[1]["result"]["structuredContent"]["state"], "ready");
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["client_busy"],
+        true
+    );
+    assert_eq!(replies[2]["result"]["structuredContent"]["state"], "ready");
+    assert!(replies[2]["result"]["structuredContent"]["client_busy"].is_null());
+    assert_eq!(
+        io.scenes.lock().unwrap().last().unwrap().pill,
+        PillState::Ready
+    );
+}
+
+#[tokio::test]
+async fn stop_clears_working() {
+    let io = Arc::new(Harness::default());
+    let control = start_with(&io, true, false).await;
+    io.hud.push(deskdive::overlay::OverlayEvent::BeginEdit);
+    settled(&control, "edit did not start", |status| {
+        status.state == SessionState::Editing
+    })
+    .await;
+    io.hud
+        .push(deskdive::overlay::OverlayEvent::SubmitCommand("go".into()));
+    settled(&control, "the command was not kept", |status| {
+        status.client_busy
+    })
+    .await;
+    io.hud.push(deskdive::overlay::OverlayEvent::StopClicked);
+    let status = settled(&control, "stop was ignored", |status| {
+        status.state == SessionState::Terminated
+    })
+    .await;
+    assert!(!status.client_busy);
+}
+
+#[tokio::test]
+async fn finishing_a_turn_returns_a_running_session_to_ready_so_typing_is_not_a_takeover() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[
+            call(1, "desktop_act", json!({"action":{"text":"hello"}})),
+            call(2, "session_status", json!({})),
+            call(3, "session_finish", json!({})),
+        ],
+    )
+    .await;
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    // Without the client's report the session would stay running for good.
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["state"],
+        "running"
+    );
+    assert_eq!(replies[2]["result"]["structuredContent"]["state"], "ready");
+    io.physical(InputKind::Key {
+        key: "a".into(),
+        pressed: true,
+    });
+    io.physical(InputKind::Motion { dx: 40., dy: 0. });
+    let replies = exchange(
+        &control,
+        &[
+            call(4, "session_status", json!({})),
+            call(5, "desktop_act", json!({"action":{"text":" again"}})),
+        ],
+    )
+    .await;
+    assert_eq!(replies[0]["result"]["structuredContent"]["state"], "ready");
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    assert_eq!(io.applied.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn act_can_return_the_frame_taken_after_the_action() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let replies = exchange(
+        &control,
+        &[
+            call(
+                1,
+                "desktop_act",
+                json!({"action":{"text":"one"},"observe":{"after_ms":0,"max_size":[32,24]}}),
+            ),
+            call(
+                2,
+                "desktop_act",
+                json!({"action":{"text":"two"},"observe":false}),
+            ),
+            call(
+                3,
+                "desktop_act",
+                json!({"action":{"text":"three"},"observe":"yes"}),
+            ),
+            call(
+                4,
+                "desktop_act",
+                json!({"action":{"text":"four"},"observe":{"after_ms":60000}}),
+            ),
+            call(
+                5,
+                "desktop_act",
+                json!({"action":{"text":"five"},"observe":{"region":[0,0,1,1]}}),
+            ),
+        ],
+    )
+    .await;
+    let result = &replies[0]["result"];
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["content"][1]["mimeType"], "image/png");
+    let meta: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["action"]["status"], "executed");
+    assert_eq!(meta["active_window"]["title"], "Draft");
+    let header = meta["envelope"].clone();
+    assert_eq!(header["observation_id"], meta["observation_id"]);
+    assert_eq!(
+        replies[1]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+    // A bad option is refused before anything is typed.
+    for reply in &replies[2..] {
+        assert_eq!(reply["error"]["code"], -32602, "{reply}");
+    }
+    let typed: Vec<_> = io
+        .applied
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, primitive)| primitive.clone())
+        .collect();
+    assert_eq!(typed.len(), 2, "{typed:?}");
+
+    // The returned envelope fences the next action like one from desktop_observe.
+    let status = control.status().await.unwrap();
+    assert_eq!(header["observation_id"], json!(status.observation_id));
+    let replies = exchange(
+        &control,
+        &[call(
+            6,
+            "desktop_act",
+            json!({"envelope":header,"action":{"text":"six"}}),
+        )],
+    )
+    .await;
+    assert_eq!(
+        replies[0]["result"]["structuredContent"]["status"],
+        "executed"
+    );
+}
+
+#[tokio::test]
+async fn a_takeover_after_the_action_keeps_its_result_and_says_why_no_frame_came() {
+    let io = Arc::new(Harness::default());
+    let control = io.start().await;
+    let pause = {
+        let io = io.clone();
+        async move {
+            // Press a key once the action has been applied, inside the settle time.
+            loop {
+                if !io.applied.lock().unwrap().is_empty() {
+                    io.physical(InputKind::Key {
+                        key: "a".into(),
+                        pressed: true,
+                    });
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+    };
+    let requests = [call(
+        1,
+        "desktop_act",
+        json!({"action":{"text":"one"},"observe":{"after_ms":300}}),
+    )];
+    let (replies, ()) = tokio::join!(exchange(&control, &requests), pause);
+    let result = &replies[0]["result"];
+    assert_eq!(result["isError"], false);
+    assert_eq!(result["structuredContent"]["status"], "executed");
+    assert_eq!(
+        result["structuredContent"]["observe_error"],
+        ERR_MCP_BLOCKED.replacen("{}", "paused", 1)
+    );
+    assert_eq!(result["content"].as_array().unwrap().len(), 1);
 }

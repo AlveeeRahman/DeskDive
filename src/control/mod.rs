@@ -184,6 +184,12 @@ pub struct ControlStatus {
     /// with `session_take_command`. Absent when nothing is waiting.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hud_command: Option<String>,
+    /// The client took a HUD command and has not called `session_finish` yet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub client_busy: bool,
+    /// The HUD is off screen: nothing has used the desktop yet, or the session was stopped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hud_hidden: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -195,6 +201,9 @@ pub struct ControlConfig {
     pub capture: CaptureRequest,
     /// MCP host mode: a HUD command is stored for the host instead of opening the brain.
     pub hud_handoff: bool,
+    /// Keep the HUD off screen until a request uses the desktop, and take it
+    /// away again when the session is stopped.
+    pub hud_auto: bool,
 }
 
 impl Default for ControlConfig {
@@ -215,6 +224,7 @@ impl Default for ControlConfig {
             ),
             capture: CaptureRequest::default(),
             hud_handoff: false,
+            hud_auto: false,
         }
     }
 }
@@ -261,6 +271,7 @@ enum Control {
     BeginEdit(Reply<()>),
     Resume(Reply<()>),
     TakeCommand(Reply<Option<String>>),
+    Finish(Reply<()>),
 }
 
 enum Request {
@@ -295,6 +306,8 @@ pub async fn start_control(
     let hud = overlay.events();
     let mut owner = owner::Owner::new(config, desktop, overlay, audio, models);
     owner.listen();
+    // Hide before the first frame so a dormant HUD never flashes on screen.
+    owner.rest_hud().await;
     owner.present().await?;
     tokio::spawn(owner.run(control_rx, request_rx, inputs, hud));
     Ok(ControlHandle { controls, requests })
@@ -367,6 +380,12 @@ impl ControlHandle {
 
     pub async fn take_command(&self) -> Result<Option<String>, ControlError> {
         ask(&self.controls, Control::TakeCommand).await
+    }
+
+    /// The client's turn is over. A session left running would read the
+    /// user's next key press as a takeover and pause.
+    pub async fn finish(&self) -> Result<(), ControlError> {
+        ask(&self.controls, Control::Finish).await
     }
 
     pub async fn stop(&self) -> Result<(), ControlError> {

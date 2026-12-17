@@ -1,5 +1,5 @@
 //! Line-delimited JSON-RPC. Only the transport writes to stdout.
-use std::collections::VecDeque;
+use std::{collections::VecDeque, time::Duration};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{ExtendedColorType, ImageEncoder, codecs::png::PngEncoder};
@@ -212,16 +212,28 @@ fn tools() -> Value {
         "properties":{"ready":action,"semantic_action":{"type":"object","required":["intent","target","expected_effect"],
             "properties":{"intent":{"type":"string","description":"Use open_url, launch_app, focus_window or clipboard_paste for native operations."},"target":text,"expected_effect":text}}}});
     let empty = json!({"type":"object","properties":{},"additionalProperties":false});
+    let observe = json!({
+        "description":"true, or capture options. The reply then carries the frame taken after the action.",
+        "type":["boolean","object"],
+        "additionalProperties":false,
+        "properties":{
+            "monitor_id":{"type":"string","minLength":1},
+            "max_size":{"type":"array","items":{"type":"integer","minimum":1},"minItems":2,"maxItems":2},
+            "after_ms":{"type":"integer","minimum":0,"maximum":MAX_SETTLE_MS,
+                "description":"How long to let the screen settle before the capture. Default 400."}
+        }
+    });
     json!([
         {"name":"desktop_observe","description":"Capture a PNG and source display geometry without the HUD.","inputSchema":{
             "type":"object","additionalProperties":false,"properties":{"monitor_id":{"type":"string","minLength":1},"max_size":{"type":"array","items":{"type":"integer","minimum":1},"minItems":2,"maxItems":2}}}},
-        {"name":"desktop_act","description":"Submit one action or semantic update (provide either action or update, not both). Pass the observed envelope to fence stale actions. Destructive actions require local confirmation.","inputSchema":{
-            "type":"object","properties":{"envelope":envelope,"action":action,"update":update},"additionalProperties":false}},
+        {"name":"desktop_act","description":"Submit one action or semantic update (provide either action or update, not both). Pass the observed envelope to fence stale actions. Destructive actions require local confirmation. Set observe to get the screen after the action in the same reply, which saves a desktop_observe call.","inputSchema":{
+            "type":"object","properties":{"envelope":envelope,"action":action,"update":update,"observe":observe},"additionalProperties":false}},
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop. An empty list clears the canvas.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"base_revision":number,"shapes":{"type":"array","items":shape}},"required":["shapes"],"additionalProperties":false}},
         {"name":"session_status","description":"Read the current session state and revision counters.","inputSchema":empty},
         {"name":"session_take_command","description":"Return and clear the command typed in the DeskDive bar. Hermes reads this. Do not call it.","inputSchema":empty},
         {"name":"session_resume","description":"Explicitly resume a paused or stopped session.","inputSchema":empty},
+        {"name":"session_finish","description":"Report that the client finished its turn. A running session returns to ready, so the user's next key press is not read as a takeover, and the Pill stops showing Working.","inputSchema":empty},
         {"name":"session_stop","description":"Stop automation, release held input and flush audio.","inputSchema":empty}
     ])
 }
@@ -232,6 +244,34 @@ struct Act {
     envelope: Option<Envelope>,
     action: Option<Action>,
     update: Option<Update>,
+    observe: Option<Value>,
+}
+
+const DEFAULT_SETTLE_MS: u64 = 400;
+const MAX_SETTLE_MS: u64 = 5_000;
+
+/// The capture to take after an action, and how long to let the screen settle first.
+fn follow_up(observe: Option<Value>) -> Result<Option<(CaptureRequest, Duration)>, Value> {
+    let mut options = match observe {
+        None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+        Some(Value::Bool(true)) => json!({}),
+        Some(options @ Value::Object(_)) => options,
+        Some(_) => return Err(error(-32602, "observe is true or a capture options object")),
+    };
+    let settle = match options
+        .as_object_mut()
+        .and_then(|fields| fields.remove("after_ms"))
+    {
+        None => DEFAULT_SETTLE_MS,
+        Some(value) => value
+            .as_u64()
+            .filter(|ms| *ms <= MAX_SETTLE_MS)
+            .ok_or_else(|| error(-32602, "after_ms is 0 to 5000"))?,
+    };
+    Ok(Some((
+        capture_params(options)?,
+        Duration::from_millis(settle),
+    )))
 }
 
 #[derive(Deserialize)]
@@ -313,7 +353,11 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
         return Err(error(-32602, "Expected an arguments object"));
     }
     match name {
-        "session_status" | "session_stop" | "session_resume" | "session_take_command" => {
+        "session_status"
+        | "session_stop"
+        | "session_resume"
+        | "session_take_command"
+        | "session_finish" => {
             if args != json!({}) {
                 return Err(error(-32602, "This tool takes no arguments"));
             }
@@ -322,6 +366,9 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
             }
             if name == "session_resume" {
                 control.resume().await.map_err(control_error)?;
+            }
+            if name == "session_finish" {
+                control.finish().await.map_err(control_error)?;
             }
             if name == "session_take_command" {
                 let command = control.take_command().await.map_err(control_error)?;
@@ -338,6 +385,7 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
     if control::blocked(status.state) {
         return Err(blocked(status.state));
     }
+    let mut after = None;
     let (header, update) = match name {
         "desktop_observe" => {
             let capture = capture_params(args)?;
@@ -351,6 +399,7 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
                 (None, Some(update @ (Update::Ready(_) | Update::SemanticAction { .. }))) => update,
                 _ => return Err(error(-32602, "Provide one action or semantic update")),
             };
+            after = follow_up(act.observe)?;
             (act.envelope.unwrap_or_else(|| envelope(&status)), update)
         }
         _ => {
@@ -408,10 +457,37 @@ async fn call(control: &ControlHandle, request: Value) -> Result<Value, Value> {
             ));
         }
     };
-    Ok(tool_result(data, false))
+    let Some((capture, settle)) = after else {
+        return Ok(tool_result(data, false));
+    };
+    // The action is done. A capture that cannot be taken now (the user took
+    // control, or the display went away) must not turn it into a failure.
+    tokio::time::sleep(settle).await;
+    let status = control.status().await.map_err(control_error)?;
+    if control::blocked(status.state) {
+        return Ok(tool_result(with_note(data, blocked(status.state)), false));
+    }
+    match control.observe(capture).await {
+        Ok(observation) => frame_result(envelope(&status), observation, Some(data)).await,
+        Err(failure) => Ok(tool_result(with_note(data, control_error(failure)), false)),
+    }
 }
 
-async fn screenshot(mut header: Envelope, observation: Observation) -> Result<Value, Value> {
+/// Attach the reason the follow-up frame is missing to an action's own result.
+fn with_note(mut data: Value, reason: Value) -> Value {
+    data["observe_error"] = reason["message"].clone();
+    data
+}
+
+async fn screenshot(header: Envelope, observation: Observation) -> Result<Value, Value> {
+    frame_result(header, observation, None).await
+}
+
+async fn frame_result(
+    mut header: Envelope,
+    observation: Observation,
+    action: Option<Value>,
+) -> Result<Value, Value> {
     let frame = observation.frame;
     let (width, height) = frame.dimensions();
     let data = tokio::task::spawn_blocking(move || {
@@ -425,7 +501,7 @@ async fn screenshot(mut header: Envelope, observation: Observation) -> Result<Va
     header.observation_id = Some(observation.observation_id);
     // Omit structuredContent on image-bearing responses: clients such as Codex
     // CLI serialize structuredContent alone and drop the sibling image block.
-    let meta = json!({
+    let mut meta = json!({
         "observation_id": observation.observation_id,
         "envelope": header,
         "bounds": observation.bounds,
@@ -435,6 +511,9 @@ async fn screenshot(mut header: Envelope, observation: Observation) -> Result<Va
         "width": width,
         "height": height,
     });
+    if let Some(action) = action {
+        meta["action"] = action;
+    }
     Ok(json!({
         "content": [
             {"type": "text", "text": meta.to_string()},
